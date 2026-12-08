@@ -1,0 +1,7 @@
+/build/
+/out/
+/cli-test-results/
+/driver-test-results/
+*.user
+*.pdb
+*.ilk
