@@ -1,6 +1,241 @@
+#include <windows.h>
 #include <stdio.h>
+#include <wchar.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
 
-int wmain(void){
-    wprintf(L"hwinfo-cli - driver assignment\n");
+/* A separate service name avoids modifying an existing HWiNFO service. */
+static const wchar_t SERVICE_NAME[] = L"HwinfoAssignment";
+static const wchar_t DEVICE_PATH[] = L"\\\\.\\HWiNFO32";
+
+static int report_error(const wchar_t *operation, DWORD error){
+    wchar_t *message = NULL;
+    FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                   FORMAT_MESSAGE_IGNORE_INSERTS, NULL, error, 0,
+                   (LPWSTR)&message, 0, NULL);
+    fwprintf(stderr, L"%ls failed (Win32 %lu): %ls\n", operation,
+             error, message ? message : L"No description available");
+    if (message) LocalFree(message);
+    return 1;
+}
+
+static int parse_dword(const wchar_t *text, DWORD *value){
+    if (text == NULL || text[0] < L'0' || text[0] > L'9'){
+        return 1;
+    }
+
+    int base = 10;
+    if (text[0] == L'0' && (text[1] == L'x' || text[1] == L'X')){
+        base = 16;
+    }
+
+    wchar_t *end = NULL;
+    errno = 0;
+
+    unsigned long long parsed = wcstoull(text, &end, base);
+
+    if (errno == ERANGE || end == text || *end != L'\0' || parsed > MAXDWORD){
+        return 1;
+    }
+
+    *value = (DWORD)parsed;
     return 0;
+}
+
+static int parse_u64(const wchar_t *text, ULONGLONG *value){
+    if (text == NULL || text[0] < L'0' || text[0] > L'9'){
+        return 1;
+    }
+
+    int base = 10;
+    if (text[0] == L'0' && (text[1] == L'x' || text[1] == L'X')){
+        base = 16;
+    }
+
+    wchar_t *end = NULL;
+    errno = 0;
+
+    unsigned long long parsed = wcstoull(text, &end, base);
+
+    if (errno == ERANGE || end == text || *end != L'\0'){
+        return 1;
+    }
+
+    *value = (ULONGLONG)parsed;
+    return 0;
+}
+
+static void usage(void){
+    wprintf(L"hwinfo-cli - driver assignment, initial implementation\n\n"
+            L"  install <driver.sys>                 Register a demand-start kernel service\n"
+            L"  start                                Load the registered driver\n"
+            L"  status                               Show service state\n"
+            L"  probe                                Query the driver identification value\n"
+            L"  stop                                 Unload the driver\n"
+            L"  uninstall                            Delete a stopped service registration\n"
+            L"  help                                 Show this help\n"
+            L"\nService: %ls\nDevice: %ls\n",
+            SERVICE_NAME, DEVICE_PATH);
+}
+
+static int install_service(const wchar_t *path){
+    wchar_t absolute[32768];
+    DWORD length = GetFullPathNameW(path, ARRAYSIZE(absolute), absolute, NULL);
+    if (!length) return report_error(L"GetFullPathName", GetLastError());
+    if (length >= ARRAYSIZE(absolute))
+        return report_error(L"Driver path", ERROR_FILENAME_EXCED_RANGE);
+    DWORD attributes = GetFileAttributesW(absolute);
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+        return report_error(L"Driver file", GetLastError());
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY)
+        return report_error(L"Driver file", ERROR_DIRECTORY);
+
+    SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+    if (!manager) return report_error(L"OpenSCManager", GetLastError());
+    SC_HANDLE service = CreateServiceW(manager, SERVICE_NAME, L"HWiNFO driver assignment", SERVICE_QUERY_STATUS, SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, absolute, NULL, NULL, NULL, NULL, NULL);
+    DWORD error = service ? ERROR_SUCCESS : GetLastError();
+    if (service) CloseServiceHandle(service);
+    CloseServiceHandle(manager);
+    if (error) return report_error(L"CreateService", error);
+    wprintf(L"Registered: %ls\nDriver: %ls\n", SERVICE_NAME, absolute);
+    return 0;
+}
+
+static int wait_for_state(SC_HANDLE service, DWORD target)
+{
+    ULONGLONG deadline = GetTickCount64() + 15000;
+    for (;;) {
+        SERVICE_STATUS state;
+        if (!QueryServiceStatus(service, &state))
+            return report_error(L"QueryServiceStatus", GetLastError());
+        if (state.dwCurrentState == target) return 0;
+        if (target == SERVICE_RUNNING && state.dwCurrentState == SERVICE_STOPPED)
+            return report_error(L"Driver start", state.dwWin32ExitCode ? state.dwWin32ExitCode : ERROR_SERVICE_NOT_ACTIVE);
+        if (GetTickCount64() >= deadline)
+            return report_error(L"Waiting for service state", ERROR_TIMEOUT);
+        Sleep(100);
+    }
+}
+
+static int service_command(const wchar_t *command){
+    DWORD access = SERVICE_QUERY_STATUS;
+    if (!wcscmp(command, L"start")) access |= SERVICE_START;
+    if (!wcscmp(command, L"stop")) access |= SERVICE_STOP;
+    if (!wcscmp(command, L"uninstall")) access |= DELETE;
+    SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!manager) return report_error(L"OpenSCManager", GetLastError());
+    SC_HANDLE service = OpenServiceW(manager, SERVICE_NAME, access);
+    DWORD error = service ? ERROR_SUCCESS : GetLastError();
+    CloseServiceHandle(manager);
+    if (!service) return report_error(L"OpenService", error);
+
+    int result = 0;
+    SERVICE_STATUS state;
+    if (!wcscmp(command, L"start")) {
+        if (!StartServiceW(service, 0, NULL)) {
+            error = GetLastError();
+            if (error != ERROR_SERVICE_ALREADY_RUNNING)
+                result = report_error(L"StartService", error);
+        }
+        if (!result) result = wait_for_state(service, SERVICE_RUNNING);
+        if (!result) wprintf(L"Driver is running.\n");
+    } else if (!wcscmp(command, L"stop")) {
+        if (!ControlService(service, SERVICE_CONTROL_STOP, &state)) {
+            error = GetLastError();
+            if (error != ERROR_SERVICE_NOT_ACTIVE)
+                result = report_error(L"ControlService", error);
+        }
+        if (!result) result = wait_for_state(service, SERVICE_STOPPED);
+        if (!result) wprintf(L"Driver is stopped.\n");
+    } else if (!QueryServiceStatus(service, &state)) {
+        result = report_error(L"QueryServiceStatus", GetLastError());
+    } else if (!wcscmp(command, L"uninstall")) {
+        if (state.dwCurrentState != SERVICE_STOPPED) {
+            fwprintf(stderr, L"Stop the service before uninstalling it.\n");
+            result = 1;
+        } else if (!DeleteService(service)) {
+            result = report_error(L"DeleteService", GetLastError());
+        } else {
+            wprintf(L"Service registration marked for deletion. Driver file retained.\n");
+        }
+    } else {
+        const wchar_t *name = L"other";
+        if (state.dwCurrentState == SERVICE_STOPPED) name = L"stopped";
+        if (state.dwCurrentState == SERVICE_RUNNING) name = L"running";
+        if (state.dwCurrentState == SERVICE_START_PENDING) name = L"start pending";
+        if (state.dwCurrentState == SERVICE_STOP_PENDING) name = L"stop pending";
+        wprintf(L"Service state: %ls (%lu)\nWin32 exit code: %lu\n"
+                L"Service-specific exit code: %lu\n", name, state.dwCurrentState,
+                state.dwWin32ExitCode, state.dwServiceSpecificExitCode);
+    }
+    CloseServiceHandle(service);
+    return result;
+}
+
+static HANDLE open_device(void){
+    HANDLE device = CreateFileW(DEVICE_PATH, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (device == INVALID_HANDLE_VALUE) {
+        report_error(L"CreateFile(device)", GetLastError());
+    }
+    return device;
+}
+
+static int query_driver_value(HANDLE device, DWORD *value){
+    DWORD bytesReturned = 0;
+    
+    BOOL success = DeviceIoControl(device, 0x85FE264C, NULL, 0, value, sizeof(*value), &bytesReturned, NULL);
+
+    if (!success){
+        DWORD error = GetLastError();
+        return report_error(L"DeviceIoControl", error);
+    }
+
+    if(bytesReturned != sizeof(*value)){
+        fwprintf(stderr, L"Unexpected response size: %lu\n", bytesReturned);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int probe_device(void){
+    HANDLE device = open_device();
+    if (device == INVALID_HANDLE_VALUE){
+        return 1;
+    }
+    
+    DWORD value = 0;
+
+    int result = query_driver_value(device, &value);
+    CloseHandle(device);
+
+    if (result != 0){
+        return result;
+    }
+    
+    wprintf(L"Driver returned: %lu\n", value);
+
+    return 0;
+}
+
+int wmain(int argc, wchar_t **argv){
+    if (argc == 1 || (argc == 2 && !wcscmp(argv[1], L"help"))) {
+        usage();
+        return 0;
+    }
+    if (argc == 3 && !wcscmp(argv[1], L"install")) {
+        return install_service(argv[2]);
+    }
+    if (argc == 2 && !wcscmp(argv[1], L"probe")){
+        return probe_device();
+    }
+    if (argc == 2 && (!wcscmp(argv[1], L"start") || !wcscmp(argv[1], L"stop") || !wcscmp(argv[1], L"status") || !wcscmp(argv[1], L"uninstall"))) {
+        return service_command(argv[1]);
+    }
+    
+    fwprintf(stderr, L"Unknown command or invalid arguments\n");
+    usage();
+    return 2;
 }
