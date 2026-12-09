@@ -10,6 +10,16 @@
 static const wchar_t SERVICE_NAME[] = L"HwinfoAssignment";
 static const wchar_t DEVICE_PATH[] = L"\\\\.\\HWiNFO32";
 
+typedef struct {
+    DWORD index;
+    DWORD reserved;
+    ULONGLONG value;
+} MSR_REQUEST;
+
+_Static_assert(sizeof(MSR_REQUEST) == 16, "MSR_REQUEST must be 16 bytes");
+
+_Static_assert(offsetof(MSR_REQUEST, value) == 8, "MSR value must be at offset 8");
+
 static int report_error(const wchar_t *operation, DWORD error){
     wchar_t *message = NULL;
     FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
@@ -76,6 +86,8 @@ static void usage(void){
             L"  stop                                 Unload the driver\n"
             L"  uninstall                            Delete a stopped service registration\n"
             L"  help                                 Show this help\n"
+            L"  msr-read <index>                     Read an MSR\n"
+            L"  msr-write <index> <value>            Write an MSR\n"
             L"\nService: %ls\nDevice: %ls\n",
             SERVICE_NAME, DEVICE_PATH);
 }
@@ -200,6 +212,56 @@ static int query_driver_value(HANDLE device, DWORD *value){
     return 0;
 }
 
+static int read_msr(HANDLE device, DWORD index, ULONGLONG *value){
+    MSR_REQUEST request = {0};
+    request.index = index;
+
+    DWORD bytesReturned = 0;
+    
+    BOOL success = DeviceIoControl(device, 0x85FE2604, &request, sizeof(request), &request, sizeof(request), &bytesReturned, NULL);
+
+    if (!success){
+        DWORD error = GetLastError();
+        return report_error(L"Read_MSR", error);
+    }
+
+    if(bytesReturned != sizeof(request)){
+        fwprintf(stderr, L"Unexpected response size: %lu\n", bytesReturned);
+        return 1;
+    }
+
+    *value = request.value;
+
+    return 0;
+}
+
+static int write_msr(HANDLE device, DWORD index, ULONGLONG value){
+    if (index >= 0x174 && index <= 0x176){
+        fwprintf(stderr, L"MSR 0x174..0x176 is blocked by the driver\n");
+        return 1;
+    }
+
+    MSR_REQUEST request = {0};
+    request.index = index;
+    request.value = value;
+
+    DWORD bytesReturned = 0;
+    
+    BOOL success = DeviceIoControl(device, 0x85FE267C, &request, sizeof(request), NULL, 0, &bytesReturned, NULL);
+
+    if (!success){
+        DWORD error = GetLastError();
+        return report_error(L"write_MSR", error);
+    }
+
+    if(bytesReturned != 0){
+        fwprintf(stderr, L"Unexpected response size: %lu\n", bytesReturned);
+        return 1;
+    }
+
+    return 0;
+}
+
 static int probe_device(void){
     HANDLE device = open_device();
     if (device == INVALID_HANDLE_VALUE){
@@ -220,6 +282,44 @@ static int probe_device(void){
     return 0;
 }
 
+static int command_read_msr(DWORD index){
+    HANDLE device = open_device();
+    if (device == INVALID_HANDLE_VALUE){
+        return 1;
+    }
+
+    ULONGLONG value = 0;
+
+    int result = read_msr(device, index, &value);
+    CloseHandle(device);
+
+    if (result != 0){
+        return result;
+    }
+    
+    wprintf(L"MSR 0x%lX = 0x%016llX\n", index, value);
+
+    return 0;
+}
+
+static int command_write_msr(DWORD index, ULONGLONG value){
+    HANDLE device = open_device();
+    if (device == INVALID_HANDLE_VALUE){
+        return 1;
+    }
+
+    int result = write_msr(device, index, value);
+    CloseHandle(device);
+
+    if (result != 0){
+        return result;
+    }
+    
+    wprintf(L"Wrote 0x%016llX to MSR 0x%lX\n", value, index);
+
+    return 0;
+}
+
 int wmain(int argc, wchar_t **argv){
     if (argc == 1 || (argc == 2 && !wcscmp(argv[1], L"help"))) {
         usage();
@@ -233,6 +333,42 @@ int wmain(int argc, wchar_t **argv){
     }
     if (argc == 2 && (!wcscmp(argv[1], L"start") || !wcscmp(argv[1], L"stop") || !wcscmp(argv[1], L"status") || !wcscmp(argv[1], L"uninstall"))) {
         return service_command(argv[1]);
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"msr-read")){
+        if (argc != 3){
+            fwprintf(stderr, L"Usage: .\\hwinfo-cli msr-read <index>\n");
+            return 2;
+        }
+
+        DWORD index = 0;
+
+        if (parse_dword(argv[2], &index) != 0){
+            fwprintf(stderr, L"Invalid MSR index\n");
+            return 2;
+        }
+
+        return command_read_msr(index);
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"msr-write")){
+        if (argc != 4){
+            fwprintf(stderr, L"Usage: .\\hwinfo-cli msr-write <index> <value>\n");
+            return 2;
+        }
+
+        DWORD index = 0;
+        ULONGLONG value = 0;
+
+        if (parse_dword(argv[2], &index) || parse_u64(argv[3], &value)){
+            fwprintf(stderr, L"Invalid index or value\n");
+            return 2;
+        }
+
+        if (index >= 0x174 && index <= 0x176){
+            fwprintf(stderr, L"MSR 0x174..0x176 is blocked by the driver\n");
+            return 2;
+        }
+
+        return command_write_msr(index, value);
     }
     
     fwprintf(stderr, L"Unknown command or invalid arguments\n");
