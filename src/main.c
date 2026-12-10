@@ -16,9 +16,18 @@ typedef struct {
     ULONGLONG value;
 } MSR_REQUEST;
 
+typedef struct {
+    DWORD port;
+    DWORD value;
+} PORT_REQUEST;
+
 _Static_assert(sizeof(MSR_REQUEST) == 16, "MSR_REQUEST must be 16 bytes");
 
 _Static_assert(offsetof(MSR_REQUEST, value) == 8, "MSR value must be at offset 8");
+
+_Static_assert(sizeof(PORT_REQUEST) == 8, "PORT_REQUEST must be 8 bytes");
+
+_Static_assert(offsetof(PORT_REQUEST, value) == 4, "Port value must be at offset 4");
 
 static int report_error(const wchar_t *operation, DWORD error){
     wchar_t *message = NULL;
@@ -88,6 +97,8 @@ static void usage(void){
             L"  help                                 Show this help\n"
             L"  msr-read <index>                     Read an MSR\n"
             L"  msr-write <index> <value>            Write an MSR\n"
+            L"  port-read <port> <size>              Read an I/O port (1, 2 or 4 bytes)\n"
+            L"  port-write <port> <size> <value>     Write an I/O port (1, 2 or 4 bytes)\n"
             L"\nService: %ls\nDevice: %ls\n",
             SERVICE_NAME, DEVICE_PATH);
 }
@@ -262,6 +273,105 @@ static int write_msr(HANDLE device, DWORD index, ULONGLONG value){
     return 0;
 }
 
+static int read_port(HANDLE device, DWORD port, DWORD width, DWORD *value){
+    if (port > 0xFFFF) {
+        fwprintf(stderr, L"Port must be between 0 and 0xFFFF\n");
+        return 1;
+    }
+
+    DWORD ioctlCode;
+
+    switch (width){
+        case 8:
+            ioctlCode = 0x85FE2614;
+            break;
+        
+        case 16:
+            ioctlCode = 0x85FE2618;
+            break;
+        
+        case 32:
+            ioctlCode = 0x85FE261C;
+            break;
+
+        default:
+            fwprintf(stderr, L"Width must be 8, 16 or 32\n");
+            return 1;
+    }
+
+    PORT_REQUEST request = {0};
+    request.port = port;
+
+    DWORD bytesReturned = 0;
+    
+    BOOL success = DeviceIoControl(device, ioctlCode, &request, sizeof(request), &request, sizeof(request), &bytesReturned, NULL);
+
+    if (!success){
+        DWORD error = GetLastError();
+        return report_error(L"read_port", error);
+    }
+
+    if(bytesReturned != sizeof(request)){
+        fwprintf(stderr, L"Unexpected response size: %lu\n", bytesReturned);
+        return 1;
+    }
+
+    *value = request.value;
+    return 0;
+}
+
+static int write_port(HANDLE device, DWORD port, DWORD width, DWORD value){
+    if (port > 0xFFFF) {
+        fwprintf(stderr, L"Port must be between 0 and 0xFFFF\n");
+        return 1;
+    }
+
+    DWORD ioctlCode;
+
+    switch (width){
+        case 8:
+            ioctlCode = 0x85FE2624;
+            break;
+        
+        case 16:
+            ioctlCode = 0x85FE2628;
+            break;
+        
+        case 32:
+            ioctlCode = 0x85FE262C;
+            break;
+
+        default:
+            fwprintf(stderr, L"Width must be 8, 16 or 32\n");
+            return 1;
+    }
+
+    if ((width == 8 && value > 0xFF) || (width == 16 && value > 0xFFFF)) {
+        fwprintf(stderr, L"Value does not fit the selected width\n");
+        return 1;
+    }
+
+    PORT_REQUEST request = {0};
+    request.port = port;
+    request.value = value;
+
+    DWORD bytesReturned = 0;
+    
+    BOOL success = DeviceIoControl(device, ioctlCode, &request, sizeof(request), NULL, 0, &bytesReturned, NULL);
+
+    if (!success){
+        DWORD error = GetLastError();
+        return report_error(L"write_port", error);
+    }
+
+    if(bytesReturned != 0){
+        fwprintf(stderr, L"Unexpected response size: %lu\n", bytesReturned);
+        return 1;
+    }
+
+    return 0;
+}
+
 static int probe_device(void){
     HANDLE device = open_device();
     if (device == INVALID_HANDLE_VALUE){
@@ -320,6 +430,44 @@ static int command_write_msr(DWORD index, ULONGLONG value){
     return 0;
 }
 
+static int command_read_port(DWORD port, DWORD sizeBytes){
+    HANDLE device = open_device();
+    if (device == INVALID_HANDLE_VALUE){
+        return 1;
+    }
+
+    DWORD value = 0;
+
+    int result = read_port(device, port, sizeBytes * 8, &value);
+    CloseHandle(device);
+
+    if (result != 0){
+        return result;
+    }
+    
+    wprintf(L"Port 0x%04lX (%lu bytes) = 0x%08lX\n", port, sizeBytes, value);
+
+    return 0;
+}
+
+static int command_write_port(DWORD port, DWORD sizeBytes, DWORD value){
+    HANDLE device = open_device();
+    if (device == INVALID_HANDLE_VALUE){
+        return 1;
+    }
+
+    int result = write_port(device, port, sizeBytes * 8, value);
+    CloseHandle(device);
+
+    if (result != 0){
+        return result;
+    }
+    
+    wprintf(L"Wrote 0x%08lX to port 0x%04lX (%lu bytes)\n", value, port, sizeBytes);
+
+    return 0;
+}
+
 int wmain(int argc, wchar_t **argv){
     if (argc == 1 || (argc == 2 && !wcscmp(argv[1], L"help"))) {
         usage();
@@ -369,6 +517,54 @@ int wmain(int argc, wchar_t **argv){
         }
 
         return command_write_msr(index, value);
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"port-read")){
+        if (argc != 4){
+            fwprintf(stderr, L"Usage: .\\hwinfo-cli port-read <port> <size>\n");
+            return 2;
+        }
+
+        DWORD port = 0;
+        DWORD sizeBytes = 0;
+
+        if (parse_dword(argv[2], &port) || parse_dword(argv[3], &sizeBytes)){
+            fwprintf(stderr, L"Invalid port or size\n");
+            return 2;
+        }
+
+        if (port > 0xFFFF || (sizeBytes != 1 && sizeBytes != 2 && sizeBytes != 4)){
+            fwprintf(stderr, L"Port must be 0..0xFFFF; size must be 1, 2 or 4 bytes\n");
+            return 2;
+        }
+
+        return command_read_port(port, sizeBytes);
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"port-write")){
+        if (argc != 5){
+            fwprintf(stderr, L"Usage: .\\hwinfo-cli port-write <port> <size> <value>\n");
+            return 2;
+        }
+
+        DWORD port = 0;
+        DWORD sizeBytes = 0;
+        DWORD value = 0;
+
+        if (parse_dword(argv[2], &port) || parse_dword(argv[3], &sizeBytes) || parse_dword(argv[4], &value)){
+            fwprintf(stderr, L"Invalid port, size or value\n");
+            return 2;
+        }
+
+        if (port > 0xFFFF || (sizeBytes != 1 && sizeBytes != 2 && sizeBytes != 4)){
+            fwprintf(stderr, L"Port must be 0..0xFFFF; size must be 1, 2 or 4 bytes\n");
+            return 2;
+        }
+
+        if ((sizeBytes == 1 && value > 0xFF) || (sizeBytes == 2 && value > 0xFFFF)){
+            fwprintf(stderr, L"Value does not fit the selected byte size\n");
+            return 2;
+        }
+
+        return command_write_port(port, sizeBytes, value);
     }
     
     fwprintf(stderr, L"Unknown command or invalid arguments\n");
