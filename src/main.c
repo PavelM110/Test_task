@@ -21,6 +21,18 @@ typedef struct {
     DWORD value;
 } PORT_REQUEST;
 
+typedef struct {
+    ULONGLONG address;
+    DWORD value;
+    DWORD reserved;
+} MEMORY_REQUEST;
+
+typedef struct {
+    ULONGLONG address;
+    DWORD size;
+    BYTE data[65536];
+} MEMORY_READ_REQUEST;
+
 _Static_assert(sizeof(MSR_REQUEST) == 16, "MSR_REQUEST must be 16 bytes");
 
 _Static_assert(offsetof(MSR_REQUEST, value) == 8, "MSR value must be at offset 8");
@@ -28,6 +40,14 @@ _Static_assert(offsetof(MSR_REQUEST, value) == 8, "MSR value must be at offset 8
 _Static_assert(sizeof(PORT_REQUEST) == 8, "PORT_REQUEST must be 8 bytes");
 
 _Static_assert(offsetof(PORT_REQUEST, value) == 4, "Port value must be at offset 4");
+
+_Static_assert(sizeof(MEMORY_REQUEST) == 16, "MEMORY_REQUEST must be 16 bytes");
+
+_Static_assert(offsetof(MEMORY_REQUEST, value) == 8, "Memory value must be at offset 8");
+
+_Static_assert(sizeof(MEMORY_READ_REQUEST) == 65552, "Memory read buffer must be 65552 bytes");
+
+_Static_assert(offsetof(MEMORY_READ_REQUEST, data) == 12, "Memory data must be at offset 12");
 
 static int report_error(const wchar_t *operation, DWORD error){
     wchar_t *message = NULL;
@@ -99,6 +119,8 @@ static void usage(void){
             L"  msr-write <index> <value>            Write an MSR\n"
             L"  port-read <port> <size>              Read an I/O port (1, 2 or 4 bytes)\n"
             L"  port-write <port> <size> <value>     Write an I/O port (1, 2 or 4 bytes)\n"
+            L"  mem-read <address> <size>            Read size bytes of physical memory\n"
+            L"  mem-write <address> <file>           Write binary file to physical memory\n"
             L"\nService: %ls\nDevice: %ls\n",
             SERVICE_NAME, DEVICE_PATH);
 }
@@ -372,6 +394,179 @@ static int write_port(HANDLE device, DWORD port, DWORD width, DWORD value){
     return 0;
 }
 
+static int read_memory_dword(HANDLE device, ULONGLONG address, DWORD *value){
+    if (address == 0 || address > (~(ULONGLONG)0 - 3)){
+        fwprintf(stderr, L"Invalid physical address for a 4-byte read\n");
+        return 1;
+    }
+
+    MEMORY_REQUEST request = {0};
+    request.address = address;
+
+    DWORD bytesReturned = 0;
+    
+    BOOL success = DeviceIoControl(device, 0x85FE2664, &request, sizeof(request), &request, sizeof(request), &bytesReturned, NULL);
+
+    if (!success){
+        DWORD error = GetLastError();
+        return report_error(L"read_memory_dword", error);
+    }
+
+    if(bytesReturned != sizeof(request)){
+        fwprintf(stderr, L"Unexpected response size: %lu\n", bytesReturned);
+        return 1;
+    }
+
+    *value = request.value;
+    return 0;
+}
+
+static int write_memory_dword(HANDLE device, ULONGLONG address, DWORD value){
+    if (address == 0 || address > (~(ULONGLONG)0 - 3)){
+        fwprintf(stderr, L"Invalid physical address for a 4-byte write\n");
+        return 1;
+    }
+
+    MEMORY_REQUEST request = {0};
+    request.address = address;
+    request.value = value;
+
+    DWORD bytesReturned = 0;
+    
+    BOOL success = DeviceIoControl(device, 0x85FE2668, &request, sizeof(request), &request, sizeof(request), &bytesReturned, NULL);
+
+    if (!success){
+        DWORD error = GetLastError();
+        return report_error(L"write_memory_dword", error);
+    }
+
+    if(bytesReturned != sizeof(request)){
+        fwprintf(stderr, L"Unexpected response size: %lu\n", bytesReturned);
+        return 1;
+    }
+
+    return 0;
+}
+
+static int read_memory_block(HANDLE device, ULONGLONG address, DWORD size, BYTE *buffer){
+    if (buffer == NULL || size == 0 || size > 65536){
+        fwprintf(stderr, L"Buffer is required; size must be 1..65536 bytes\n");
+        return 1;
+    }
+
+    if (address == 0 || address > (~(ULONGLONG)0 - (size - 1))){
+        fwprintf(stderr, L"Invalid physical memory range\n");
+        return 1;
+    }
+
+    MEMORY_READ_REQUEST *request = calloc(1, sizeof(*request));
+    if (request == NULL){
+        fwprintf(stderr, L"Cannot allocate request buffer\n");
+        return 1;
+    }
+
+    request->address = address;
+    request->size = size;
+    DWORD bytesReturned = 0;
+    
+    BOOL success = DeviceIoControl(device, 0x85FE2608, request, sizeof(*request), request, sizeof(*request), &bytesReturned, NULL);
+
+    if (!success){
+        DWORD error = GetLastError();
+        free(request);
+        return report_error(L"read_memory_block", error);
+    }
+
+    if(bytesReturned != sizeof(*request)){
+        fwprintf(stderr, L"Unexpected response size: %lu\n", bytesReturned);
+        free(request);
+        return 1;
+    }
+
+    memcpy(buffer, request->data, size);
+    free(request);
+    return 0; 
+}
+
+static int read_memory(HANDLE device, ULONGLONG address, DWORD size, BYTE *buffer){
+    if (buffer == NULL || size == 0){
+        fwprintf(stderr, L"Buffer is required; size must be positive\n");
+        return 1;
+    }
+
+    if (address == 0 || address > (~(ULONGLONG)0 - (size - 1))){
+        fwprintf(stderr, L"Invalid physical memory range\n");
+        return 1;
+    }
+
+    DWORD offset = 0;
+
+    while (offset < size){
+        DWORD chunk = size - offset;
+        if (chunk > 65536){
+            chunk = 65536;
+        }
+
+        int result = read_memory_block(device, address + offset, chunk, buffer + offset);
+        if (result != 0){
+            return result;
+        }
+
+        offset += chunk;
+    }
+
+    return 0;
+}
+
+static int write_memory(HANDLE device, ULONGLONG address, DWORD size, const BYTE *buffer){
+    if (buffer == NULL || size == 0){
+        fwprintf(stderr, L"Buffer is required; size must be positive\n");
+        return 1;
+    }
+
+    if (address == 0 || address > (~(ULONGLONG)0 - (size - 1))){
+        fwprintf(stderr, L"Invalid physical memory range\n");
+        return 1;
+    }
+
+    if (size < 4){
+        DWORD value = 0;
+
+        int result = read_memory_dword(device, address, &value);
+        if (result != 0){
+            return result;
+        }
+
+        memcpy(&value, buffer, size);
+        return write_memory_dword(device, address, value);
+    }
+
+    DWORD remained = size % 4;
+    DWORD fullsize = size - remained;
+
+    for (DWORD offset = 0; offset < fullsize; offset += 4){
+        DWORD value = 0;
+        memcpy(&value, buffer + offset, sizeof(value));
+
+        int result = write_memory_dword(device, address + offset, value);
+        if (result != 0){
+            return result;
+        }
+    }
+
+    if (remained != 0){
+        DWORD value = 0;
+        memcpy(&value, buffer + size - 4, sizeof(value));
+
+        int result = write_memory_dword(device, address + size - 4, value);
+        if (result != 0){
+            return result;
+        }
+    }
+
+    return 0;
+}
+
 static int probe_device(void){
     HANDLE device = open_device();
     if (device == INVALID_HANDLE_VALUE){
@@ -464,6 +659,117 @@ static int command_write_port(DWORD port, DWORD sizeBytes, DWORD value){
     }
     
     wprintf(L"Wrote 0x%08lX to port 0x%04lX (%lu bytes)\n", value, port, sizeBytes);
+
+    return 0;
+}
+
+static int command_read_memory(ULONGLONG address, DWORD size){
+    BYTE *buffer = malloc(size);
+    if (buffer == NULL){
+        fwprintf(stderr, L"Cannot allocate memory buffer\n");
+        return 1;
+    }
+
+    HANDLE device = open_device();
+    if (device == INVALID_HANDLE_VALUE){
+        free(buffer);
+        return 1;
+    }
+
+    int result = read_memory(device, address, size, buffer);
+    CloseHandle(device);
+
+    if (result != 0){
+        free(buffer);
+        return result;
+    }
+
+    for (DWORD i = 0; i < size; i++){
+        if (i % 16 == 0){
+            wprintf(L"%016llX: ", address + i);
+        }
+
+        wprintf(L"%02X ", (unsigned int)buffer[i]);
+
+        if (i % 16 == 15 || i == size - 1){
+            wprintf(L"\n");
+        }
+    }
+
+    free(buffer);
+    return 0;
+}
+
+static int command_write_memory(ULONGLONG address, const wchar_t *path){
+    FILE *file = NULL;
+    errno_t error = _wfopen_s(&file, path, L"rb");
+
+    if (error != 0){
+        fwprintf(stderr, L"Cannot open input file (error %d)\n", error);
+        return 1;
+    }
+
+    if (_fseeki64(file, 0, SEEK_END) != 0){
+        fwprintf(stderr, L"Cannot seek to end of input file\n");
+        fclose(file);
+        return 1;
+    }
+
+    __int64 fileSize = _ftelli64(file);
+
+    if (fileSize < 1 || fileSize > MAXDWORD){
+        fwprintf(stderr, L"Invalid file size\n");
+        fclose(file);
+        return 1;
+    }
+
+    if (_fseeki64(file, 0, SEEK_SET) != 0){
+        fwprintf(stderr, L"Cannot seek to beginning of input file\n");
+        fclose(file);
+        return 1;
+    }
+
+    DWORD size = (DWORD)fileSize;
+
+    if (address == 0 || address > (~(ULONGLONG)0 - (size - 1))){
+        fwprintf(stderr, L"Invalid physical memory range\n");
+        fclose(file);
+        return 1;
+    }
+    
+    BYTE *buffer = malloc(size);
+    if (buffer == NULL){
+        fwprintf(stderr, L"Cannot allocate input buffer\n");
+        fclose(file);
+        return 1;
+    }
+
+    size_t bytesRead = fread(buffer, 1, size, file);
+    int readError = ferror(file);
+    fclose(file);
+
+    if (readError != 0 || bytesRead != size){
+        fwprintf(stderr, L"Cannot read the complete input file\n");
+        free(buffer);
+        return 1;
+    }
+
+    HANDLE device = open_device();
+    if (device == INVALID_HANDLE_VALUE){
+        free(buffer);
+        return 1;
+    }
+
+    int result = write_memory(device, address, size, buffer);
+    CloseHandle(device);
+    free(buffer);
+
+    if (result != 0){
+        fwprintf(stderr, L"Memory write failed; part of the range may already have been written\n");
+        return result;
+    }
+
+    wprintf(L"Wrote %lu bytes to physical address 0x%016llX\n", size, address);
 
     return 0;
 }
@@ -565,6 +871,47 @@ int wmain(int argc, wchar_t **argv){
         }
 
         return command_write_port(port, sizeBytes, value);
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"mem-read")){
+        if (argc != 4){
+            fwprintf(stderr, L"Usage: .\\hwinfo-cli mem-read <address> <size>\n");
+            return 2;
+        }
+
+        ULONGLONG address = 0;
+        DWORD size = 0;
+
+        if (parse_u64(argv[2], &address) || parse_dword(argv[3], &size)){
+            fwprintf(stderr, L"Invalid address or size\n");
+            return 2;
+        }
+
+        if (size == 0){
+            fwprintf(stderr, L"Size must be at least 1 byte\n");
+            return 2;
+        }
+
+        if (address == 0 || address > (~(ULONGLONG)0 - (size - 1))){
+            fwprintf(stderr, L"Cannot read this address\n");
+            return 2;
+        }
+
+        return command_read_memory(address, size);
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"mem-write")){
+        if (argc != 4){
+            fwprintf(stderr, L"Usage: .\\hwinfo-cli mem-write <address> <file>\n");
+            return 2;
+        }
+
+        ULONGLONG address = 0;
+
+        if (parse_u64(argv[2], &address) != 0 || address == 0){
+            fwprintf(stderr, L"Invalid address\n");
+            return 2;
+        }
+
+        return command_write_memory(address, argv[3]);
     }
     
     fwprintf(stderr, L"Unknown command or invalid arguments\n");
